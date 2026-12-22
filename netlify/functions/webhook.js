@@ -1,34 +1,33 @@
-import crypto from "crypto";
-import https from "https";
-import { createClient } from "@supabase/supabase-js";
+const crypto = require("crypto");
+const https = require("https");
+const Stripe = require("stripe");
+const { createClient } = require("@supabase/supabase-js");
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY
-);
+const ACCESS_BASE =
+  "https://dulcet-sorbet-41b108.netlify.app/access";
 
-function normalizeName(name) {
-  if (!name) return "";
-  return String(name)
-    .trim()
-    .replace(/[’‘]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/\s+/g, " ");
+const TOURS = {
+  Ross: "Ross Island Uncovered: Castles, Copper & Conflict",
+  Muckross: "Muckross Park Revealed: History, Folklore & Wildlife",
+  National: "Discover Killarney National Park",
+  Hags: "Hag's Glen: Path to the Devil's Ladder"
+};
+
+function respond(statusCode, body) {
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  };
 }
 
-function cleanProductForEmail(productName) {
-  return normalizeName(productName).replace(/\s*\(copy\)\s*$/i, "").trim();
+function requiredEnv(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`Missing ${name}`);
+  return value;
 }
 
-const MATCH_RULES = [
-  { contains: "Killarney Town", folder: "Town" },
-  { contains: "Discover Killarney National Park", folder: "National" },
-  { contains: "Hag", folder: "Hags" },
-  { contains: "Muckross Park Revealed", folder: "Muckross" },
-  { contains: "Ross Island Uncovered", folder: "Ross" },
-];
-
-function resendRequest(payload, apiKey) {
+function resendRequest(payload, idempotencyKey) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(payload);
 
@@ -38,15 +37,16 @@ function resendRequest(payload, apiKey) {
         path: "/emails",
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
+          Authorization: `Bearer ${requiredEnv("RESEND_API_KEY")}`,
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(data),
-        },
+          "Idempotency-Key": idempotencyKey
+        }
       },
       (res) => {
         let body = "";
 
-        res.on("data", (chunk) => {
+        res.on("data", chunk => {
           body += chunk;
         });
 
@@ -54,199 +54,316 @@ function resendRequest(payload, apiKey) {
           const status = res.statusCode || 500;
 
           if (status >= 200 && status < 300) {
-            try {
-              resolve(JSON.parse(body));
-            } catch {
-              resolve(body);
-            }
+            resolve(body);
           } else {
-            reject(new Error(`Resend error (${status}): ${body}`));
+            reject(new Error(`Resend failed: ${status}`));
           }
         });
       }
     );
 
-    req.on("error", (err) => {
-      reject(new Error(`Resend request failed: ${err.message}`));
+    req.setTimeout(8000, () => {
+      req.destroy(new Error("Resend request timed out"));
     });
 
+    req.on("error", reject);
     req.write(data);
     req.end();
   });
 }
 
-async function sendAccessEmail({ to, productName, accessUrl }) {
-  const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.RESEND_FROM_EMAIL;
-  const replyTo = process.env.SUPPORT_REPLY_TO || "info@killarneyaudiotours.com";
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
-  if (!apiKey) throw new Error("Missing RESEND_API_KEY");
-  if (!from) throw new Error("Missing RESEND_FROM_EMAIL");
-  if (!to) throw new Error("Missing customer email");
+async function sendAccessEmail(email, tours, sessionId) {
+  const subject = tours.length === 1
+    ? `Your Tour Access Link – ${tours[0].product}`
+    : "Your Killarney Audio Tours Access Links";
 
-  const displayName = cleanProductForEmail(productName);
-  const subject = `Your Tour Access Link – ${displayName}`;
+  const links = tours.map(tour => ({
+    name: tour.product,
+    url: `${ACCESS_BASE}?token=${encodeURIComponent(tour.token)}`
+  }));
 
   const text = [
     "Thanks for your purchase!",
     "",
-    `Tour: ${displayName}`,
+    ...links.flatMap(link => [
+      link.name,
+      link.url,
+      ""
+    ]),
+    "Each access link can be opened up to 4 times.",
+    "If you need assistance, simply reply to this email.",
     "",
-    "Your access link:",
-    accessUrl,
-    "",
-    "For security reasons, this access link can be opened up to 4 times.",
-    "If you have any trouble accessing your tour, just reply to this email.",
-    "",
-    "Enjoy your tour!",
-    "Killarney Audio Tours",
+    "Enjoy your experience!",
+    "Killarney Audio Tours"
   ].join("\n");
 
   const html = `
-<div style="font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; line-height:1.6; font-size:16px;">
-  <h2 style="margin:0 0 12px 0;">Your Tour Access</h2>
-  <p style="margin:0 0 12px 0;">Thanks for your purchase!</p>
-  <p style="margin:0 0 16px 0;"><strong>${displayName}</strong></p>
+    <div style="font-family:system-ui,Arial,sans-serif;
+                font-size:16px;line-height:1.6;">
+      <h2>Your Tour Access</h2>
+      <p>Thanks for your purchase!</p>
 
-  <p style="margin:0 0 16px 0;">
-    <a href="${accessUrl}" style="display:inline-block;padding:12px 18px;border-radius:10px;text-decoration:none;background:#111;color:#fff;">
-      Open your tour
-    </a>
-  </p>
+      ${links.map(link => `
+        <p><strong>${escapeHtml(link.name)}</strong></p>
+        <p>
+          <a href="${escapeHtml(link.url)}"
+             style="display:inline-block;padding:12px 18px;
+                    border-radius:10px;background:#111;
+                    color:#fff;text-decoration:none;">
+            Open your tour
+          </a>
+        </p>
+        <p style="word-break:break-word;">
+          <a href="${escapeHtml(link.url)}">
+            ${escapeHtml(link.url)}
+          </a>
+        </p>
+      `).join("")}
 
-  <p style="margin:0 0 8px 0;"><strong>Or use this link:</strong></p>
-  <p style="margin:0 0 16px 0; word-break: break-word;">
-    <a href="${accessUrl}">${accessUrl}</a>
-  </p>
+      <p>Each access link can be opened up to
+         <strong>4 times</strong>.</p>
 
-  <p style="margin:0 0 12px 0; color:#555;">
-    For security reasons, this access link can be opened up to <strong>4</strong> times.
-  </p>
+      <p>If you have any trouble accessing your tour,
+         simply reply to this email.</p>
 
-  <p style="margin:0 0 12px 0; color:#555;">
-    If you have any trouble accessing your tour, simply reply to this email.
-  </p>
+      <p>Enjoy your experience,<br>
+         Killarney Audio Tours</p>
+    </div>
+  `;
 
-  <p style="margin:0;">Enjoy your experience,<br/>Killarney Audio Tours</p>
-</div>
-`.trim();
-
-  return resendRequest(
-    {
-      from,
-      to,
-      subject,
-      text,
-      html,
-      replyTo,
-    },
-    apiKey
-  );
+  await resendRequest({
+    from: requiredEnv("RESEND_FROM_EMAIL"),
+    to: [email],
+    reply_to: process.env.SUPPORT_REPLY_TO ||
+      "info@killarneyaudiotours.com",
+    subject,
+    text,
+    html
+  }, `tour-access/${sessionId}`);
 }
 
-export async function handler(event) {
+async function findToken(supabase, orderId) {
+  const { data, error } = await supabase
+    .from("tokens")
+    .select("order_id,token,product,tour_folder,stripe_email_sent_at")
+    .eq("order_id", orderId)
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+
+  return data;
+}
+
+async function getOrCreateToken(supabase, sessionId, folder) {
+  const orderId = `stripe:${sessionId}:${folder}`;
+  const existing = await findToken(supabase, orderId);
+
+  if (existing) return existing;
+
+  const { data, error } = await supabase
+    .from("tokens")
+    .insert({
+      order_id: orderId,
+      token: crypto.randomBytes(16).toString("hex"),
+      product: TOURS[folder],
+      tour_folder: folder,
+      created_at: new Date().toISOString(),
+      expires_at: "2099-01-01T00:00:00.000Z",
+      uses: 0,
+      max_uses: 4
+    })
+    .select("order_id,token,product,tour_folder,stripe_email_sent_at")
+    .single();
+
+  if (error) {
+    // Another delivery may already have created this token.
+    if (error.code === "23505") {
+      const existing = await findToken(supabase, orderId);
+      if (existing) return existing;
+    }
+
+    throw new Error(error.message);
+  }
+
+  return data;
+}
+
+exports.handler = async function (event) {
+  if (event.httpMethod !== "POST") {
+    return respond(405, { error: "Method not allowed" });
+  }
+
   try {
-    const body = JSON.parse(event.body || "{}");
-
-    const orderId = String(body?.data?.id || "").trim();
-    const customerEmail = String(body?.data?.attributes?.user_email || "").trim();
-
-    const rawProductName =
-      body?.data?.attributes?.first_order_item?.product_name ||
-      body?.data?.line_items?.[0]?.name ||
-      body?.data?.attributes?.product_name;
-
-    const productName = normalizeName(rawProductName);
-
-    if (!orderId) {
-      return { statusCode: 400, body: "Missing order ID" };
-    }
-
-    if (!productName) {
-      return { statusCode: 400, body: "Missing product name" };
-    }
-
-    const { data: existing, error: existingError } = await supabase
-      .from("tokens")
-      .select("token, tour_folder, product")
-      .eq("order_id", orderId)
-      .maybeSingle();
-
-    if (existingError) throw new Error(existingError.message);
-
-    if (existing?.token) {
-      const existingUrl = `https://dulcet-sorbet-41b108.netlify.app/access?token=${existing.token}`;
-
-      return {
-        statusCode: 200,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          success: true,
-          alreadyProcessed: true,
-          accessUrl: existingUrl,
-        }),
-      };
-    }
-
-    const match = MATCH_RULES.find((rule) =>
-      productName.toLowerCase().includes(rule.contains.toLowerCase())
+    const stripe = new Stripe(
+      requiredEnv("STRIPE_SECRET_KEY")
     );
 
-    if (!match) {
-      return {
-        statusCode: 200,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          success: false,
-          message: "Product not recognized (no MATCH_RULE matched).",
-          productName,
-        }),
-      };
+    const signature = Object.entries(event.headers || {})
+      .find(([key]) => key.toLowerCase() === "stripe-signature")
+      ?.[1];
+
+    const rawBody = event.isBase64Encoded
+      ? Buffer.from(event.body || "", "base64")
+      : event.body || "";
+
+    let stripeEvent;
+
+    try {
+      stripeEvent = stripe.webhooks.constructEvent(
+        rawBody,
+        signature,
+        requiredEnv("STRIPE_WEBHOOK_SECRET")
+      );
+    } catch (error) {
+      return respond(400, {
+        error: "Invalid webhook signature"
+      });
     }
 
-    const tourFolder = match.folder;
-    const token = crypto.randomBytes(16).toString("hex");
-    const expiresAt = new Date("2099-01-01T00:00:00.000Z");
+    const supportedEvents = [
+      "checkout.session.completed",
+      "checkout.session.async_payment_succeeded"
+    ];
 
-    const { error: insertError } = await supabase.from("tokens").insert([
-      {
-        order_id: orderId,
-        token,
-        product: productName,
-        tour_folder: tourFolder,
-        created_at: new Date().toISOString(),
-        expires_at: expiresAt.toISOString(),
-        uses: 0,
-        max_uses: 4,
-      },
-    ]);
+    if (!supportedEvents.includes(stripeEvent.type)) {
+      return respond(200, { received: true });
+    }
 
-    if (insertError) throw new Error(insertError.message);
+    const mode = requiredEnv("STRIPE_MODE");
 
-    const accessUrl = `https://dulcet-sorbet-41b108.netlify.app/access?token=${token}`;
+    if (!["test", "live"].includes(mode)) {
+      throw new Error("Invalid STRIPE_MODE");
+    }
 
-    await sendAccessEmail({
-      to: customerEmail,
-      productName,
-      accessUrl,
+    const isLive = mode === "live";
+
+    if (stripeEvent.livemode !== isLive) {
+      return respond(400, {
+        error: "Incorrect payment environment"
+      });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(
+      stripeEvent.data.object.id,
+      { expand: ["line_items"] }
+    );
+
+    if (session.livemode !== isLive) {
+      return respond(400, {
+        error: "Incorrect session environment"
+      });
+    }
+
+    if (
+      session.mode !== "payment" ||
+      session.status !== "complete" ||
+      session.payment_status !== "paid"
+    ) {
+      return respond(200, {
+        received: true,
+        fulfilled: false
+      });
+    }
+
+    const email = session.customer_details?.email ||
+      session.customer_email;
+
+    if (!email) {
+      throw new Error("Missing customer email");
+    }
+
+    // Only the authorised tester can receive sandbox access.
+    if (!isLive) {
+      const testEmail = requiredEnv("STRIPE_TEST_EMAIL");
+
+      if (email.toLowerCase() !== testEmail.toLowerCase()) {
+        return respond(200, {
+          received: true,
+          fulfilled: false,
+          reason: "Unauthorised test recipient"
+        });
+      }
+    }
+
+    // Map approved Stripe price IDs to existing tour folders.
+    const priceMap = JSON.parse(
+      requiredEnv("STRIPE_PRICE_MAP")
+    );
+
+    const items = session.line_items?.data || [];
+
+    if (!items.length || session.line_items?.has_more) {
+      throw new Error("Unable to read complete order items");
+    }
+
+    const folders = new Set();
+
+    for (const item of items) {
+      const priceId = item.price?.id;
+      const mappedTours = priceMap[priceId];
+
+      if (
+        item.quantity !== 1 ||
+        !Array.isArray(mappedTours) ||
+        mappedTours.length === 0
+      ) {
+        throw new Error("Unrecognised product or quantity");
+      }
+
+      for (const folder of mappedTours) {
+        if (!Object.hasOwn(TOURS, folder)) {
+          throw new Error("Invalid tour folder");
+        }
+
+        folders.add(folder);
+      }
+    }
+
+    const supabase = createClient(
+      requiredEnv("SUPABASE_URL"),
+      requiredEnv("SUPABASE_SERVICE_ROLE_KEY")
+    );
+
+    const tours = [];
+
+    for (const folder of folders) {
+      tours.push(
+        await getOrCreateToken(supabase, session.id, folder)
+      );
+    }
+
+    if (!tours.every(tour => tour.stripe_email_sent_at)) {
+      await sendAccessEmail(email, tours, session.id);
+
+      const { error } = await supabase
+        .from("tokens")
+        .update({
+          stripe_email_sent_at: new Date().toISOString()
+        })
+        .in("order_id", tours.map(tour => tour.order_id));
+
+      if (error) throw new Error(error.message);
+    }
+
+    return respond(200, {
+      success: true,
+      toursFulfilled: tours.length
     });
 
-    return {
-      statusCode: 200,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        success: true,
-        productName,
-        tourFolder,
-        accessUrl,
-        emailedTo: customerEmail || null,
-      }),
-    };
   } catch (error) {
-    console.error("Webhook error:", error);
-    return {
-      statusCode: 500,
-      body: "Webhook error: " + error.message,
-    };
+    console.error("Stripe fulfilment error:", error.message);
+
+    return respond(500, {
+      error: "Unable to fulfil order"
+    });
   }
-}
+};

@@ -19,6 +19,7 @@
   },
   "homepage": "https://github.com/Eoghan3306/tour-access-layer#readme",
   "dependencies": {
-    "@supabase/supabase-js": "^2.95.3"
+    "@supabase/supabase-js": "^2.95.3",
+    "stripe": "^23.4.0"
   }
 }
